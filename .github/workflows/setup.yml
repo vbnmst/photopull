@@ -1,0 +1,305 @@
+name: Build
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Files
+        run: |
+          mkdir -p app/src/main/java/com/cyberneurova/photopull
+          mkdir -p app/src/main/res/layout
+          mkdir -p gradle/wrapper
+
+          printf '%s\n' 'pluginManagement{repositories{google();mavenCentral();gradlePluginPortal()}}' 'dependencyResolutionManagement{repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS);repositories{google();mavenCentral()}}' 'rootProject.name="PhotoPull"' 'include(":app")' > settings.gradle.kts
+
+          printf '%s\n' 'plugins{id("com.android.application") version "8.5.2" apply false' 'id("org.jetbrains.kotlin.android") version "1.9.24" apply false}' > build.gradle.kts
+
+          printf '%s\n' 'org.gradle.jvmargs=-Xmx2048m' 'android.useAndroidX=true' > gradle.properties
+
+          printf '%s\n' 'distributionBase=GRADLE_USER_HOME' 'distributionPath=wrapper/dists' 'distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-bin.zip' 'zipStoreBase=GRADLE_USER_HOME' 'zipStorePath=wrapper/dists' > gradle/wrapper/gradle-wrapper.properties
+
+          curl -sLo gradle/wrapper/gradle-wrapper.jar https://raw.githubusercontent.com/gradle/gradle/v8.7.0/gradle/wrapper/gradle-wrapper.jar
+          curl -sLo gradlew https://raw.githubusercontent.com/gradle/gradle/v8.7.0/gradlew
+          chmod +x gradlew
+
+          cat > app/build.gradle.kts <<'A'
+          plugins{id("com.android.application");id("org.jetbrains.kotlin.android")}
+          android{
+            namespace="com.cyberneurova.photopull"
+            compileSdk=34
+            defaultConfig{applicationId="com.cyberneurova.photopull";minSdk=24;targetSdk=34;versionCode=1;versionName="1.0"}
+            compileOptions{sourceCompatibility=JavaVersion.VERSION_17;targetCompatibility=JavaVersion.VERSION_17}
+            kotlinOptions{jvmTarget="17"}
+            buildFeatures{viewBinding=true}
+          }
+          dependencies{
+            implementation("androidx.core:core-ktx:1.13.1")
+            implementation("androidx.appcompat:appcompat:1.7.0")
+            implementation("androidx.constraintlayout:constraintlayout:2.1.4")
+            implementation("androidx.recyclerview:recyclerview:1.3.2")
+            implementation("org.nanohttpd:nanohttpd:2.3.1")
+            implementation("com.github.bumptech.glide:glide:4.16.0")
+            implementation("com.google.zxing:core:3.5.3")
+          }
+          A
+
+          cat > app/src/main/AndroidManifest.xml <<'A'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+            <application android:label="سحب الصور" android:usesCleartextTraffic="true"
+              android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".PhotoServer" android:exported="false"
+                android:foregroundServiceType="dataSync"/>
+            </application>
+          </manifest>
+          A
+
+          cat > app/src/main/res/layout/activity_main.xml <<'A'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+            android:layout_width="match_parent" android:layout_height="match_parent"
+            android:orientation="vertical" android:padding="16dp" android:background="#0B0F14">
+            <TextView android:id="@+id/status" android:layout_width="match_parent"
+              android:layout_height="wrap_content" android:text="السيرفر متوقف" android:textColor="#8BA0B5"/>
+            <Button android:id="@+id/toggle" android:layout_width="match_parent"
+              android:layout_height="wrap_content" android:text="تشغيل السيرفر"/>
+            <ImageView android:id="@+id/qr" android:layout_width="200dp" android:layout_height="200dp"
+              android:layout_gravity="center" android:layout_marginTop="12dp" android:background="#FFF"/>
+            <TextView android:id="@+id/link" android:layout_width="match_parent"
+              android:layout_height="wrap_content" android:textColor="#38BDF8" android:gravity="center"/>
+            <androidx.recyclerview.widget.RecyclerView android:id="@+id/gallery"
+              android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1"/>
+          </LinearLayout>
+          A
+
+          cat > app/src/main/res/layout/item_photo.xml <<'A'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+            android:layout_width="match_parent" android:layout_height="120dp" android:layout_margin="4dp">
+            <ImageView android:id="@+id/thumb" android:layout_width="match_parent"
+              android:layout_height="match_parent" android:scaleType="centerCrop"/>
+            <ImageButton android:id="@+id/delete" android:layout_width="28dp" android:layout_height="28dp"
+              android:layout_gravity="top|end" android:background="#AA000000"
+              android:src="@android:drawable/ic_menu_close_clear_cancel"/>
+          </FrameLayout>
+          A
+
+          cat > app/src/main/java/com/cyberneurova/photopull/PhotoServer.kt <<'A'
+          package com.cyberneurova.photopull
+
+          import android.app.*
+          import android.content.Intent
+          import android.os.IBinder
+          import fi.iki.elonen.NanoHTTPD
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+          import java.net.Inet4Address
+          import java.net.NetworkInterface
+          import java.util.UUID
+
+          class PhotoServer : Service() {
+            companion object {
+              const val PORT = 8080
+              var instance: PhotoServer? = null
+              private val ls = mutableSetOf<(String) -> Unit>()
+              fun observe(c: (String) -> Unit) { ls.add(c) }
+              fun unobserve(c: (String) -> Unit) { ls.remove(c) }
+              fun emit(e: String) { ls.toList().forEach { it(e) } }
+            }
+            private var http: HttpServer? = null
+            override fun onBind(i: Intent?): IBinder? = null
+            override fun onCreate() {
+              super.onCreate()
+              instance = this
+              val ch = NotificationChannel("pp", "سيرفر", NotificationManager.IMPORTANCE_LOW)
+              getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+              val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+              startForeground(1, Notification.Builder(this, "pp")
+                .setContentTitle("السيرفر شغال").setContentIntent(pi)
+                .setSmallIcon(android.R.drawable.ic_menu_gallery).build())
+            }
+            override fun onStartCommand(i: Intent?, f: Int, s: Int): Int {
+              if (http == null) http = HttpServer().also { it.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false) }
+              return START_STICKY
+            }
+            override fun onDestroy() { http?.stop(); http = null; instance = null; super.onDestroy() }
+            fun dir(): File = File(filesDir, "uploads").also { if (!it.exists()) it.mkdirs() }
+            fun ip(): String = try {
+              NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
+                .firstOrNull { it is Inet4Address && !it.isLoopbackAddress && it.isSiteLocalAddress }
+                ?.hostAddress ?: "127.0.0.1"
+            } catch (_: Exception) { "127.0.0.1" }
+            fun url() = "http://${ip()}:$PORT/"
+
+            inner class HttpServer : NanoHTTPD(PORT) {
+              override fun serve(s: Session): Response = try {
+                when {
+                  s.uri == "/" -> newFixedLengthResponse(Response.Status.OK, "text/html", Assets.desktop())
+                  s.uri == "/upload" -> newFixedLengthResponse(Response.Status.OK, "text/html", Assets.mobile())
+                  s.uri == "/api/list" -> {
+                    val a = JSONArray()
+                    dir().listFiles()?.sortedByDescending { it.lastModified() }?.forEach {
+                      a.put(JSONObject().put("name", it.name).put("url", "/media/${it.name}"))
+                    }
+                    newFixedLengthResponse(Response.Status.OK, "application/json", JSONObject().put("files", a).toString())
+                  }
+                  s.uri == "/api/upload" -> {
+                    val saved = JSONArray()
+                    s.parseBody().values.filterIsInstance<HashMap<*, *>>().forEach { m ->
+                      val tmp = File(m["tmpFileName"] as? String ?: return@forEach)
+                      if (!tmp.exists()) return@forEach
+                      val n = "${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(8)}.jpg"
+                      tmp.copyTo(File(dir(), n), overwrite = true)
+                      saved.put(JSONObject().put("name", n).put("url", "/media/$n"))
+                    }
+                    emit("refresh")
+                    newFixedLengthResponse(Response.Status.OK, "application/json", JSONObject().put("count", saved.length()).toString())
+                  }
+                  s.uri?.startsWith("/media/") == true -> {
+                    val f = File(dir(), File(s.uri!!.removePrefix("/media/")).name)
+                    if (!f.exists()) newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "no")
+                    else newChunkedResponse(Response.Status.OK, "image/jpeg", f.inputStream())
+                  }
+                  s.uri?.startsWith("/api/file/") == true -> {
+                    File(dir(), File(s.uri!!.removePrefix("/api/file/")).name).delete()
+                    emit("refresh")
+                    newFixedLengthResponse(Response.Status.OK, "application/json", "{}")
+                  }
+                  else -> newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "404")
+                }
+              } catch (e: Exception) {
+                newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", e.message)
+              }
+            }
+          }
+          A
+
+          cat > app/src/main/java/com/cyberneurova/photopull/Assets.kt <<'A'
+          package com.cyberneurova.photopull
+
+          object Assets {
+            fun desktop() = "<!DOCTYPE html><html dir='rtl'><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'><style>body{background:#0b0f14;color:#eee;font-family:sans-serif;padding:16px}#g{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:10px}img{width:100%;height:130px;object-fit:cover;border-radius:10px}.c{position:relative}.d{position:absolute;top:4px;left:4px;background:#000a;color:#fff;border:none;border-radius:50%;width:24px;height:24px}</style></head><body><h2>الصور</h2><div id='g'></div><script>async function l(){const r=await fetch('/api/list');const j=await r.json();const g=document.getElementById('g');g.innerHTML='';j.files.forEach(f=>{const d=document.createElement('div');d.className='c';const i=document.createElement('img');i.src=f.url;const b=document.createElement('button');b.className='d';b.textContent='x';b.onclick=async()=>{await fetch('/api/file/'+f.name);d.remove()};d.append(i,b);g.appendChild(d)})}l();setInterval(l,3000)</script></body></html>"
+
+            fun mobile() = "<!DOCTYPE html><html dir='rtl'><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'><style>body{background:#0b0f14;color:#eee;font-family:sans-serif;padding:20px;display:flex;flex-direction:column;gap:14px}label{background:#2563eb;color:#fff;padding:16px;border-radius:12px;text-align:center;font-weight:bold}input{display:none}button{background:#16a34a;color:#fff;padding:16px;border:none;border-radius:12px;font-size:16px}#p{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}#p img{width:100%;height:70px;object-fit:cover;border-radius:8px}</style></head><body><h2>ارفع صورك</h2><label>اختار صور<input id='i' type='file' accept='image/*' multiple></label><div id='p'></div><button id='s' disabled>إرسال</button><div id='l'></div><script>let q=[];const i=document.getElementById('i'),p=document.getElementById('p'),s=document.getElementById('s');i.onchange=e=>{q=q.concat([...e.target.files]);d()};function d(){p.innerHTML='';q.forEach((f,x)=>{const m=document.createElement('img');m.src=URL.createObjectURL(f);m.onclick=()=>{q.splice(x,1);d()};p.appendChild(m)});s.disabled=!q.length;s.textContent='إرسال ('+q.length+')'}s.onclick=()=>{const fd=new FormData();q.forEach(f=>fd.append('photos',f));fetch('/api/upload',{method:'POST',body:fd}).then(r=>r.json()).then(j=>{document.getElementById('l').textContent='تم '+j.count;q=[];d()})}</script></body></html>"
+          }
+          A
+
+          cat > app/src/main/java/com/cyberneurova/photopull/GalleryAdapter.kt <<'A'
+          package com.cyberneurova.photopull
+
+          import android.view.*
+          import android.widget.*
+          import androidx.recyclerview.widget.RecyclerView
+          import com.bumptech.glide.Glide
+          import java.io.File
+
+          class GalleryAdapter(val items: MutableList<File>, val del: (File) -> Unit) :
+            RecyclerView.Adapter<GalleryAdapter.H>() {
+            class H(v: View) : RecyclerView.ViewHolder(v) {
+              val t: ImageView = v.findViewById(R.id.thumb)
+              val d: ImageButton = v.findViewById(R.id.delete)
+            }
+            override fun onCreateViewHolder(p: ViewGroup, t: Int) =
+              H(LayoutInflater.from(p.context).inflate(R.layout.item_photo, p, false))
+            override fun onBindViewHolder(h: H, pos: Int) {
+              Glide.with(h.t).load(items[pos]).into(h.t)
+              h.d.setOnClickListener { del(items[pos]) }
+            }
+            override fun getItemCount() = items.size
+            fun sub(l: List<File>) { items.clear(); items.addAll(l); notifyDataSetChanged() }
+          }
+          A
+
+          cat > app/src/main/java/com/cyberneurova/photopull/MainActivity.kt <<'A'
+          package com.cyberneurova.photopull
+
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.os.Bundle
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+          import androidx.recyclerview.widget.GridLayoutManager
+          import com.cyberneurova.photopull.databinding.ActivityMainBinding
+          import com.google.zxing.BarcodeFormat
+          import com.google.zxing.qrcode.QRCodeWriter
+          import java.io.File
+
+          class MainActivity : AppCompatActivity() {
+            lateinit var b: ActivityMainBinding
+            lateinit var ad: GalleryAdapter
+            var run = false
+            val lis: (String) -> Unit = { runOnUiThread { ref() } }
+
+            override fun onCreate(s: Bundle?) {
+              super.onCreate(s)
+              b = ActivityMainBinding.inflate(layoutInflater)
+              setContentView(b.root)
+              ad = GalleryAdapter(mutableListOf(), ::del)
+              b.gallery.layoutManager = GridLayoutManager(this, 3)
+              b.gallery.adapter = ad
+              b.toggle.setOnClickListener { if (run) st() else go() }
+              PhotoServer.observe(lis)
+              ref()
+            }
+
+            fun go() {
+              ContextCompat.startForegroundService(this, Intent(this, PhotoServer::class.java))
+              run = true
+              b.toggle.text = "إيقاف"
+              b.status.text = "بانتظار..."
+              Thread {
+                Thread.sleep(500)
+                val u = PhotoServer.instance?.url() ?: "http://127.0.0.1:8080/"
+                val sz = 460
+                val bits = QRCodeWriter().encode(u, BarcodeFormat.QR_CODE, sz, sz)
+                val bmp = Bitmap.createBitmap(sz, sz, Bitmap.Config.RGB_565)
+                for (x in 0 until sz) for (y in 0 until sz)
+                  bmp.setPixel(x, y, if (bits[x, y]) -0x1000000 else -1)
+                runOnUiThread { b.link.text = u; b.qr.setImageBitmap(bmp) }
+              }.start()
+            }
+
+            fun st() {
+              stopService(Intent(this, PhotoServer::class.java))
+              run = false
+              b.toggle.text = "تشغيل"
+              b.status.text = "متوقف"
+              b.link.text = ""
+              b.qr.setImageDrawable(null)
+            }
+
+            fun ref() {
+              val f = File(filesDir, "uploads").listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
+              ad.sub(f)
+            }
+            fun del(f: File) { f.delete(); ref() }
+            override fun onDestroy() { PhotoServer.unobserve(lis); super.onDestroy() }
+          }
+          A
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Build
+        run: ./gradlew assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: app/build/outputs/apk/debug/app-debug.apk
